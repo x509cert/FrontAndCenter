@@ -15,6 +15,7 @@ __declspec(dllexport) LRESULT CALLBACK MinimizeHookProc(int code, WPARAM wp, LPA
         HWND hwnd = (HWND)wp;
         HANDLE mapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, TASKBAR_CLICK_MAPPING);
         BOOL block = FALSE;
+        HWND coordinator = NULL;
         if (mapping) {
             TASKBAR_CLICK_STATE *state = (TASKBAR_CLICK_STATE *)MapViewOfFile(
                 mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(TASKBAR_CLICK_STATE));
@@ -23,12 +24,17 @@ __declspec(dllexport) LRESULT CALLBACK MinimizeHookProc(int code, WPARAM wp, LPA
                 if (ticket && state->enabled && state->foreground == HandleToUlong(hwnd) &&
                     GetTickCount() - state->time <= TASKBAR_CLICK_TIMEOUT && !IsIconic(hwnd)) {
                     block = InterlockedCompareExchange(&state->pending, 0, ticket) == ticket;
+                    if (block)
+                        coordinator = (HWND)UlongToHandle(state->coordinator);
                 }
                 UnmapViewOfFile(state);
             }
             CloseHandle(mapping);
         }
-        if (block) return 1;
+        if (block) {
+            PostMessageW(coordinator, WM_TASKBAR_MAXIMIZE, (WPARAM)hwnd, 0);
+            return 1;
+        }
     }
     return CallNextHookEx(NULL, code, wp, lp);
 }

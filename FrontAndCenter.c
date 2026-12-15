@@ -1,9 +1,9 @@
 /*
  * FrontAndCenter.c - Tray utility: clicking an active app's taskbar icon
- * leaves its window in front; other minimize actions work normally.
+ * maximizes its window; other minimize actions work normally.
  *
  * Tray menu (right-click):
- *   [x] Keep active window on taskbar click   (double-click tray icon toggles)
+ *   [x] Maximize active window on taskbar click   (double-click tray icon toggles)
  *   [ ] Center window when activated
  *   [ ] Start with Windows
  *       Exit
@@ -111,7 +111,6 @@ static BOOL IsEligible(HWND hwnd)
     ex    = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (!(style & WS_VISIBLE)) return FALSE;
     if (ex & WS_EX_TOOLWINDOW) return FALSE;
-    if ((style & WS_CAPTION) != WS_CAPTION) return FALSE;
 
     if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) {
         if (!lstrcmpW(cls, L"Shell_TrayWnd") || !lstrcmpW(cls, L"Shell_SecondaryTrayWnd") ||
@@ -123,12 +122,29 @@ static BOOL IsEligible(HWND hwnd)
 
 /* ---------------- actions ---------------- */
 
+static void MaximizeWindow(HWND hwnd)
+{
+    RECT rect;
+    MONITORINFO mi;
+
+    if (IsIconic(hwnd) || IsZoomed(hwnd)) return;
+    if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MAXIMIZEBOX)) return;
+    mi.cbSize = sizeof(mi);
+    if (GetWindowRect(hwnd, &rect) &&
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi) &&
+        rect.left <= mi.rcMonitor.left && rect.top <= mi.rcMonitor.top &&
+        rect.right >= mi.rcMonitor.right && rect.bottom >= mi.rcMonitor.bottom)
+        return;
+    ShowWindowAsync(hwnd, SW_MAXIMIZE);
+}
+
 static void CenterWindow(HWND hwnd)
 {
     RECT wr, area;
     MONITORINFO mi;
     int w, h, x, y;
 
+    if ((GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) != WS_CAPTION) return;
     if (IsIconic(hwnd) || IsZoomed(hwnd)) return;
     if (!GetWindowRect(hwnd, &wr)) return;
 
@@ -195,8 +211,6 @@ static LRESULT CALLBACK MouseHookProc(int code, WPARAM wp, LPARAM lp)
                 g_clickState->time = mouse->time;
             else
                 InterlockedExchange(&g_clickState->pending, 0);
-        } else if (wp == WM_MOUSEMOVE && g_clickState->pending && !IsTaskbarPoint(mouse->pt)) {
-            InterlockedExchange(&g_clickState->pending, 0);
         }
     }
     return CallNextHookEx(NULL, code, wp, lp);
@@ -225,11 +239,11 @@ static BOOL InstallMinimizeGuard(void)
     WCHAR path[MAX_PATH];
     HOOKPROC proc;
 #if defined(_M_ARM64) || defined(__aarch64__)
-    LPCWSTR name = L"FrontAndCenterTaskbarHook-arm64.dll";
+    LPCWSTR name = L"FrontAndCenterTaskbarHook-v2-arm64.dll";
 #elif defined(_WIN64)
-    LPCWSTR name = L"FrontAndCenterTaskbarHook-x64.dll";
+    LPCWSTR name = L"FrontAndCenterTaskbarHook-v2-x64.dll";
 #else
-    LPCWSTR name = L"FrontAndCenterTaskbarHook-x86.dll";
+    LPCWSTR name = L"FrontAndCenterTaskbarHook-v2-x86.dll";
 #endif
     if (g_hookCbt) return TRUE;
     if (!SiblingPath(path, ARRAYSIZE(path), name)) return FALSE;
@@ -324,7 +338,7 @@ static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD ev, HWND hwnd,
         PostMessageW(g_hwnd, WM_DO_CENTER, (WPARAM)hwnd, 0);
 }
 
-static BOOL InstallHooks(void)
+static BOOL InstallHooks(HWND owner)
 {
     g_clickMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
                                        sizeof(TASKBAR_CLICK_STATE), TASKBAR_CLICK_MAPPING);
@@ -333,6 +347,7 @@ static BOOL InstallHooks(void)
                                                       0, 0, sizeof(TASKBAR_CLICK_STATE));
     if (!g_clickState) return FALSE;
     ZeroMemory(g_clickState, sizeof(*g_clickState));
+    g_clickState->coordinator = HandleToUlong(owner);
     InterlockedExchange(&g_clickState->enabled, g_enabled);
     g_hookMouse = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, GetModuleHandleW(NULL), 0);
     g_hookKeyboard = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHookProc, GetModuleHandleW(NULL), 0);
@@ -412,7 +427,7 @@ static void ShowMenu(HWND hwnd)
     HMENU m = CreatePopupMenu();
     if (!m) return;
 
-    AppendMenuW(m, MF_STRING | (g_enabled ? MF_CHECKED : 0), IDM_ENABLE,  L"Keep active window on taskbar click");
+    AppendMenuW(m, MF_STRING | (g_enabled ? MF_CHECKED : 0), IDM_ENABLE,  L"Maximize active window on taskbar click");
     AppendMenuW(m, MF_STRING | (g_center  ? MF_CHECKED : 0), IDM_CENTER,  L"Center window when activated");
     AppendMenuW(m, MF_STRING | (StartupIsEnabled() ? MF_CHECKED : 0), IDM_STARTUP, L"Start with Windows");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -431,7 +446,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_CREATE:
-        if (!InstallHooks()) {
+        if (!InstallHooks(hwnd)) {
             MessageBoxW(hwnd, L"Cannot install window hooks. Keep all generated hook DLLs and helper EXEs beside FrontAndCenter.exe.",
                         APP_NAME, MB_OK | MB_ICONERROR);
             return -1;
@@ -446,6 +461,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_LBUTTONDBLCLK: SetEnabled(!g_enabled); break;
         }
         return 0;
+
+    case WM_TASKBAR_MAXIMIZE: {
+        HWND target = (HWND)wp;
+        if (g_enabled && target == GetForegroundWindow() && IsEligible(target))
+            MaximizeWindow(target);
+        return 0;
+    }
 
     case WM_DO_CENTER:
         if (g_center && IsWindow((HWND)wp)) CenterWindow((HWND)wp);
