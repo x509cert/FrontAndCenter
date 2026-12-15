@@ -1,0 +1,4 @@
+#include "resource.h"
+
+IDI_FRONTANDCENTER ICON "FrontAndCenter.ico"
+IDI_FRONTANDCENTER_DISABLED ICON "FrontAndCenter-disabled.ico"
