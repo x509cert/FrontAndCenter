@@ -4,6 +4,7 @@
  *
  * Tray menu (right-click):
  *   [x] Maximize active window on taskbar click   (double-click tray icon toggles)
+ *   [ ] Minimize on third taskbar click
  *   [ ] Center window when activated
  *   [ ] Start with Windows
  *       Exit
@@ -19,8 +20,11 @@
 #define _UNICODE
 #endif
 #define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
 #include <windows.h>
+#include <ole2.h>
 #include <shellapi.h>
+#include <uiautomationclient.h>
 #include <wchar.h>
 #include "resource.h"
 #include "TaskbarClick.h"
@@ -31,12 +35,14 @@
 
 #define WM_TRAY         (WM_APP + 1)
 #define WM_DO_CENTER    (WM_APP + 3)
+#define BUTTON_WAIT_MS  50
 
 #define ID_TRAY         1
 #define IDM_ENABLE      100
 #define IDM_CENTER      101
 #define IDM_STARTUP     102
 #define IDM_EXIT        103
+#define IDM_MINIMIZE_THIRD 104
 
 static HWND           g_hwnd;
 static HWINEVENTHOOK  g_hookFg;
@@ -47,8 +53,15 @@ static HMODULE        g_hookModule;
 static HANDLE         g_clickMapping;
 static TASKBAR_CLICK_STATE *g_clickState;
 static LONG           g_clickTicket;
+static HWND           g_pressedWindow;
+static DWORD          g_pressTime;
+static HANDLE         g_buttonTest;
+static POINT          g_pressPoint;
+static RECT           g_buttonBounds;
 static PROCESS_INFORMATION g_hookHosts[2];
 static BOOL           g_enabled = TRUE;
+static BOOL           g_minimizeOnThirdClick;
+static HWND           g_thirdClickWindow;
 static BOOL           g_center  = FALSE;
 static UINT           g_msgTaskbarCreated;
 static NOTIFYICONDATAW g_nid;
@@ -122,20 +135,20 @@ static BOOL IsEligible(HWND hwnd)
 
 /* ---------------- actions ---------------- */
 
-static void MaximizeWindow(HWND hwnd)
+static BOOL CanMaximizeWindow(HWND hwnd)
 {
     RECT rect;
     MONITORINFO mi;
 
-    if (IsIconic(hwnd) || IsZoomed(hwnd)) return;
-    if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MAXIMIZEBOX)) return;
+    if (IsIconic(hwnd) || IsZoomed(hwnd)) return FALSE;
+    if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MAXIMIZEBOX)) return FALSE;
     mi.cbSize = sizeof(mi);
     if (GetWindowRect(hwnd, &rect) &&
         GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi) &&
         rect.left <= mi.rcMonitor.left && rect.top <= mi.rcMonitor.top &&
         rect.right >= mi.rcMonitor.right && rect.bottom >= mi.rcMonitor.bottom)
-        return;
-    ShowWindowAsync(hwnd, SW_MAXIMIZE);
+        return FALSE;
+    return TRUE;
 }
 
 static void CenterWindow(HWND hwnd)
@@ -180,37 +193,106 @@ static BOOL IsTaskbarPoint(POINT point)
     return TRUE;
 }
 
+static BOOL IsTaskListButton(IUIAutomationElement *item, POINT point)
+{
+    CONTROLTYPEID type;
+    WCHAR legacy[64];
+    BSTR cls = NULL;
+    BOOL match;
+    if (FAILED(IUIAutomationElement_get_CurrentControlType(item, &type)) ||
+        type != UIA_ButtonControlTypeId)
+        return FALSE;
+    if (GetClassNameW(WindowFromPoint(point), legacy, ARRAYSIZE(legacy)) &&
+        !lstrcmpW(legacy, L"MSTaskListWClass"))
+        return TRUE;
+    match = SUCCEEDED(IUIAutomationElement_get_CurrentClassName(item, &cls)) &&
+            cls && !lstrcmpW(cls, L"Taskbar.TaskListButtonAutomationPeer");
+    SysFreeString(cls);
+    return match;
+}
+
+/* Explorer's accessibility provider can block. Never call it on the input thread. */
+static DWORD WINAPI FindTaskbarButton(void *unused)
+{
+    IUIAutomation *ui = NULL;
+    IUIAutomationElement *item = NULL;
+    RECT bounds;
+    (void)unused;
+
+    SetRectEmpty(&g_buttonBounds);
+    if (FAILED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) return 0;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
+                                   &IID_IUIAutomation, (void **)&ui)) &&
+        SUCCEEDED(IUIAutomation_ElementFromPoint(ui, g_pressPoint, &item)) && item &&
+        IsTaskListButton(item, g_pressPoint) &&
+        SUCCEEDED(IUIAutomationElement_get_CurrentBoundingRectangle(item, &bounds)))
+        g_buttonBounds = bounds;
+    if (item) IUIAutomationElement_Release(item);
+    if (ui) IUIAutomation_Release(ui);
+    CoUninitialize();
+    return 0;
+}
+
+static void CancelClick(void)
+{
+    g_pressedWindow = NULL;
+    InterlockedExchange(&g_clickState->pending, 0);
+}
+
+static void BeginClick(const MSLLHOOKSTRUCT *mouse)
+{
+    HWND foreground = GetForegroundWindow();
+    if (!IsEligible(foreground) || IsIconic(foreground)) return;
+    if (g_buttonTest) {
+        if (WaitForSingleObject(g_buttonTest, 0) != WAIT_OBJECT_0) return;
+        CloseHandle(g_buttonTest);
+    }
+    g_pressPoint = mouse->pt;
+    g_pressTime = mouse->time;
+    g_buttonTest = CreateThread(NULL, 0, FindTaskbarButton, NULL, 0, NULL);
+    if (g_buttonTest) g_pressedWindow = foreground;
+}
+
+static void FinishClick(const MSLLHOOKSTRUCT *mouse)
+{
+    HWND foreground = g_pressedWindow;
+    LONG ticket;
+    g_pressedWindow = NULL;
+    /* Publish only after release over the same button. A slow lookup leaves Windows in control. */
+    if (!foreground || !IsTaskbarPoint(mouse->pt) ||
+        WaitForSingleObject(g_buttonTest, BUTTON_WAIT_MS) != WAIT_OBJECT_0 ||
+        !PtInRect(&g_buttonBounds, g_pressPoint) || !PtInRect(&g_buttonBounds, mouse->pt) ||
+        GetForegroundWindow() != foreground)
+        return;
+    /* Without a ticket, Windows performs the normal taskbar minimize. */
+    if (foreground == g_thirdClickWindow && !CanMaximizeWindow(foreground)) {
+        g_thirdClickWindow = NULL;
+        return;
+    }
+    ticket = InterlockedIncrement(&g_clickTicket);
+    if (!ticket) ticket = InterlockedIncrement(&g_clickTicket);
+    g_clickState->foreground = HandleToUlong(foreground);
+    g_clickState->time = mouse->time;
+    InterlockedExchange(&g_clickState->pending, ticket);
+}
+
 static LRESULT CALLBACK MouseHookProc(int code, WPARAM wp, LPARAM lp)
 {
     if (code == HC_ACTION && g_clickState) {
         const MSLLHOOKSTRUCT *mouse = (const MSLLHOOKSTRUCT *)lp;
         if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN ||
             wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN) {
-            InterlockedExchange(&g_clickState->pending, 0);
+            CancelClick();
             if (wp == WM_LBUTTONDOWN && g_enabled &&
                 !(GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
                 !(GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
                 !(GetAsyncKeyState(VK_MENU) & 0x8000) &&
                 !(GetAsyncKeyState(VK_LWIN) & 0x8000) &&
                 !(GetAsyncKeyState(VK_RWIN) & 0x8000) &&
-                IsTaskbarPoint(mouse->pt)) {
-                HWND foreground = GetForegroundWindow();
-                if (IsEligible(foreground) && !IsIconic(foreground)) {
-                    LONG ticket = InterlockedIncrement(&g_clickTicket);
-                    if (ticket <= 0) {
-                        InterlockedExchange(&g_clickTicket, 1);
-                        ticket = 1;
-                    }
-                    g_clickState->foreground = HandleToUlong(foreground);
-                    g_clickState->time = mouse->time;
-                    InterlockedExchange(&g_clickState->pending, ticket);
-                }
-            }
-        } else if (wp == WM_LBUTTONUP && g_clickState->pending) {
-            if (IsTaskbarPoint(mouse->pt))
-                g_clickState->time = mouse->time;
-            else
-                InterlockedExchange(&g_clickState->pending, 0);
+                IsTaskbarPoint(mouse->pt))
+                BeginClick(mouse);
+        } else if (wp == WM_LBUTTONUP) {
+            FinishClick(mouse);
         }
     }
     return CallNextHookEx(NULL, code, wp, lp);
@@ -219,7 +301,7 @@ static LRESULT CALLBACK MouseHookProc(int code, WPARAM wp, LPARAM lp)
 static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wp, LPARAM lp)
 {
     if (code == HC_ACTION && g_clickState)
-        InterlockedExchange(&g_clickState->pending, 0);
+        CancelClick();
     return CallNextHookEx(NULL, code, wp, lp);
 }
 
@@ -239,11 +321,11 @@ static BOOL InstallMinimizeGuard(void)
     WCHAR path[MAX_PATH];
     HOOKPROC proc;
 #if defined(_M_ARM64) || defined(__aarch64__)
-    LPCWSTR name = L"FrontAndCenterTaskbarHook-v2-arm64.dll";
+    LPCWSTR name = L"FrontAndCenterTaskbarHook-v3-arm64.dll";
 #elif defined(_WIN64)
-    LPCWSTR name = L"FrontAndCenterTaskbarHook-v2-x64.dll";
+    LPCWSTR name = L"FrontAndCenterTaskbarHook-v3-x64.dll";
 #else
-    LPCWSTR name = L"FrontAndCenterTaskbarHook-v2-x86.dll";
+    LPCWSTR name = L"FrontAndCenterTaskbarHook-v3-x86.dll";
 #endif
     if (g_hookCbt) return TRUE;
     if (!SiblingPath(path, ARRAYSIZE(path), name)) return FALSE;
@@ -327,14 +409,15 @@ static BOOL StartHookHosts(void)
 static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD ev, HWND hwnd,
                                   LONG idObject, LONG idChild, DWORD thread, DWORD time)
 {
-    (void)hook; (void)thread; (void)time;
+    (void)hook; (void)thread;
     if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
-    if (ev == EVENT_SYSTEM_FOREGROUND && g_clickState &&
-        g_clickState->foreground != HandleToUlong(hwnd))
-        InterlockedExchange(&g_clickState->pending, 0);
-    if (!IsEligible(hwnd)) return;
-
-    if (ev == EVENT_SYSTEM_FOREGROUND && g_center)
+    if (ev != EVENT_SYSTEM_FOREGROUND || hwnd != GetForegroundWindow()) return;
+    if (hwnd != g_thirdClickWindow) g_thirdClickWindow = NULL;
+    /* Out-of-context notifications may predate the press, including across tick wrap. */
+    if (g_clickState && (LONG)(time - g_pressTime) >= 0 &&
+        (g_pressedWindow ? g_pressedWindow != hwnd : g_clickState->foreground != HandleToUlong(hwnd)))
+        CancelClick();
+    if (g_center && IsEligible(hwnd))
         PostMessageW(g_hwnd, WM_DO_CENTER, (WPARAM)hwnd, 0);
 }
 
@@ -369,6 +452,7 @@ static void RemoveHooks(void)
         InterlockedExchange(&g_clickState->enabled, FALSE);
     }
     if (g_hookMouse) { UnhookWindowsHookEx(g_hookMouse); g_hookMouse = NULL; }
+    if (g_buttonTest) { CloseHandle(g_buttonTest); g_buttonTest = NULL; }
     if (g_hookKeyboard) { UnhookWindowsHookEx(g_hookKeyboard); g_hookKeyboard = NULL; }
     if (g_hookFg)  { UnhookWinEvent(g_hookFg);  g_hookFg  = NULL; }
     if (g_hookCbt) { UnhookWindowsHookEx(g_hookCbt); g_hookCbt = NULL; }
@@ -413,8 +497,9 @@ static void TrayAdd(HWND hwnd)
 static void SetEnabled(BOOL on)
 {
     g_enabled = on;
+    g_thirdClickWindow = NULL;
     if (g_clickState) {
-        InterlockedExchange(&g_clickState->pending, 0);
+        CancelClick();
         InterlockedExchange(&g_clickState->enabled, on);
     }
     RegWriteDword(L"Enabled", on);
@@ -428,6 +513,8 @@ static void ShowMenu(HWND hwnd)
     if (!m) return;
 
     AppendMenuW(m, MF_STRING | (g_enabled ? MF_CHECKED : 0), IDM_ENABLE,  L"Maximize active window on taskbar click");
+    AppendMenuW(m, MF_STRING | (g_minimizeOnThirdClick ? MF_CHECKED : 0) | (g_enabled ? 0 : MF_GRAYED),
+                IDM_MINIMIZE_THIRD, L"Minimize on third taskbar click");
     AppendMenuW(m, MF_STRING | (g_center  ? MF_CHECKED : 0), IDM_CENTER,  L"Center window when activated");
     AppendMenuW(m, MF_STRING | (StartupIsEnabled() ? MF_CHECKED : 0), IDM_STARTUP, L"Start with Windows");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -464,18 +551,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_TASKBAR_MAXIMIZE: {
         HWND target = (HWND)wp;
-        if (g_enabled && target == GetForegroundWindow() && IsEligible(target))
-            MaximizeWindow(target);
+        if (g_enabled && target == GetForegroundWindow() && IsEligible(target) && !IsIconic(target)) {
+            if (CanMaximizeWindow(target)) ShowWindowAsync(target, SW_MAXIMIZE);
+            g_thirdClickWindow = g_minimizeOnThirdClick ? target : NULL;
+        }
         return 0;
     }
 
     case WM_DO_CENTER:
-        if (g_center && IsWindow((HWND)wp)) CenterWindow((HWND)wp);
+        if (g_center && (HWND)wp == GetForegroundWindow() && IsEligible((HWND)wp))
+            CenterWindow((HWND)wp);
         return 0;
 
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case IDM_ENABLE:  SetEnabled(!g_enabled); break;
+        case IDM_MINIMIZE_THIRD:
+            g_minimizeOnThirdClick = !g_minimizeOnThirdClick;
+            g_thirdClickWindow = NULL;
+            RegWriteDword(L"MinimizeOnThirdClick", g_minimizeOnThirdClick);
+            break;
         case IDM_CENTER:  g_center = !g_center; RegWriteDword(L"Center", g_center); break;
         case IDM_STARTUP: StartupSet(!StartupIsEnabled()); break;
         case IDM_EXIT:    DestroyWindow(hwnd); break;
@@ -513,6 +608,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
     g_enabled = RegReadDword(L"Enabled", 1) != 0;
+    g_minimizeOnThirdClick = RegReadDword(L"MinimizeOnThirdClick", 0) != 0;
     g_center  = RegReadDword(L"Center", 0) != 0;
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
