@@ -6,24 +6,29 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "TaskbarClick.h"
 
 __declspec(dllexport) LRESULT CALLBACK MinimizeHookProc(int code, WPARAM wp, LPARAM lp)
 {
     if (code == HCBT_MINMAX &&
         ((int)lp == SW_MINIMIZE || (int)lp == SW_SHOWMINIMIZED || (int)lp == SW_SHOWMINNOACTIVE)) {
         HWND hwnd = (HWND)wp;
-        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        DWORD enabled = 1, size = sizeof(enabled);
-
-        if (!IsIconic(hwnd) && GetAncestor(hwnd, GA_ROOT) == hwnd &&
-            (style & (WS_VISIBLE | WS_CAPTION)) == (WS_VISIBLE | WS_CAPTION) &&
-            !(ex & WS_EX_TOOLWINDOW)) {
-            RegGetValueW(HKEY_CURRENT_USER, L"Software\\FrontAndCenter", L"Enabled",
-                         RRF_RT_REG_DWORD, NULL, &enabled, &size);
-            if (enabled)
-                return 1;
+        HANDLE mapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, TASKBAR_CLICK_MAPPING);
+        BOOL block = FALSE;
+        if (mapping) {
+            TASKBAR_CLICK_STATE *state = (TASKBAR_CLICK_STATE *)MapViewOfFile(
+                mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(TASKBAR_CLICK_STATE));
+            if (state) {
+                LONG ticket = InterlockedCompareExchange(&state->pending, 0, 0);
+                if (ticket && state->enabled && state->foreground == HandleToUlong(hwnd) &&
+                    GetTickCount() - state->time <= TASKBAR_CLICK_TIMEOUT && !IsIconic(hwnd)) {
+                    block = InterlockedCompareExchange(&state->pending, 0, ticket) == ticket;
+                }
+                UnmapViewOfFile(state);
+            }
+            CloseHandle(mapping);
         }
+        if (block) return 1;
     }
     return CallNextHookEx(NULL, code, wp, lp);
 }

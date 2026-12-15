@@ -1,9 +1,9 @@
 /*
- * FrontAndCenter.c - Tray utility: windows never minimize; clicking a
- * taskbar icon always brings the app to the foreground.
+ * FrontAndCenter.c - Tray utility: clicking an active app's taskbar icon
+ * leaves its window in front; other minimize actions work normally.
  *
  * Tray menu (right-click):
- *   [x] Never minimize / force to front   (double-click tray icon toggles)
+ *   [x] Keep active window on taskbar click   (double-click tray icon toggles)
  *   [ ] Center window when activated
  *   [ ] Start with Windows
  *       Exit
@@ -23,13 +23,13 @@
 #include <shellapi.h>
 #include <wchar.h>
 #include "resource.h"
+#include "TaskbarClick.h"
 
 #define APP_NAME        L"FrontAndCenter"
 #define REG_KEY         L"Software\\FrontAndCenter"
 #define RUN_KEY         L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 
 #define WM_TRAY         (WM_APP + 1)
-#define WM_FORCE_FRONT  (WM_APP + 2)
 #define WM_DO_CENTER    (WM_APP + 3)
 
 #define ID_TRAY         1
@@ -39,10 +39,14 @@
 #define IDM_EXIT        103
 
 static HWND           g_hwnd;
-static HWINEVENTHOOK  g_hookMin;
 static HWINEVENTHOOK  g_hookFg;
 static HHOOK          g_hookCbt;
+static HHOOK          g_hookMouse;
+static HHOOK          g_hookKeyboard;
 static HMODULE        g_hookModule;
+static HANDLE         g_clickMapping;
+static TASKBAR_CLICK_STATE *g_clickState;
+static LONG           g_clickTicket;
 static PROCESS_INFORMATION g_hookHosts[2];
 static BOOL           g_enabled = TRUE;
 static BOOL           g_center  = FALSE;
@@ -119,34 +123,6 @@ static BOOL IsEligible(HWND hwnd)
 
 /* ---------------- actions ---------------- */
 
-/* Get past the foreground lock: make our process the last-input source
- * (zero-length mouse move) and attach to the current foreground thread. */
-static void ForceForeground(HWND hwnd)
-{
-    INPUT in;
-    HWND  fg       = GetForegroundWindow();
-    DWORD me       = GetCurrentThreadId();
-    DWORD fgThread = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
-    BOOL  attached = FALSE;
-
-    if (fg == hwnd) return;
-
-    ZeroMemory(&in, sizeof(in));
-    in.type = INPUT_MOUSE;
-    in.mi.dwFlags = MOUSEEVENTF_MOVE;   /* dx = dy = 0 */
-    SendInput(1, &in, sizeof(in));
-
-    if (fgThread && fgThread != me)
-        attached = AttachThreadInput(me, fgThread, TRUE);
-
-    BringWindowToTop(hwnd);
-    SetForegroundWindow(hwnd);
-    SetFocus(hwnd);
-
-    if (attached)
-        AttachThreadInput(me, fgThread, FALSE);
-}
-
 static void CenterWindow(HWND hwnd)
 {
     RECT wr, area;
@@ -171,7 +147,67 @@ static void CenterWindow(HWND hwnd)
     SetWindowPos(hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
 
-/* ---------------- WinEvent hook ---------------- */
+/* ---------------- taskbar input and window hooks ---------------- */
+
+static BOOL IsTaskbarPoint(POINT point)
+{
+    HWND root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+    HWND tray;
+    WCHAR cls[64];
+    RECT rect;
+    if (!GetClassNameW(root, cls, ARRAYSIZE(cls))) return FALSE;
+    if (lstrcmpW(cls, L"Shell_TrayWnd") && lstrcmpW(cls, L"Shell_SecondaryTrayWnd"))
+        return FALSE;
+    tray = FindWindowExW(root, NULL, L"TrayNotifyWnd", NULL);
+    if (tray && GetWindowRect(tray, &rect) && PtInRect(&rect, point))
+        return FALSE;
+    return TRUE;
+}
+
+static LRESULT CALLBACK MouseHookProc(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HC_ACTION && g_clickState) {
+        const MSLLHOOKSTRUCT *mouse = (const MSLLHOOKSTRUCT *)lp;
+        if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN ||
+            wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN) {
+            InterlockedExchange(&g_clickState->pending, 0);
+            if (wp == WM_LBUTTONDOWN && g_enabled &&
+                !(GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
+                !(GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+                !(GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                !(GetAsyncKeyState(VK_LWIN) & 0x8000) &&
+                !(GetAsyncKeyState(VK_RWIN) & 0x8000) &&
+                IsTaskbarPoint(mouse->pt)) {
+                HWND foreground = GetForegroundWindow();
+                if (IsEligible(foreground) && !IsIconic(foreground)) {
+                    LONG ticket = InterlockedIncrement(&g_clickTicket);
+                    if (ticket <= 0) {
+                        InterlockedExchange(&g_clickTicket, 1);
+                        ticket = 1;
+                    }
+                    g_clickState->foreground = HandleToUlong(foreground);
+                    g_clickState->time = mouse->time;
+                    InterlockedExchange(&g_clickState->pending, ticket);
+                }
+            }
+        } else if (wp == WM_LBUTTONUP && g_clickState->pending) {
+            if (IsTaskbarPoint(mouse->pt))
+                g_clickState->time = mouse->time;
+            else
+                InterlockedExchange(&g_clickState->pending, 0);
+        } else if (wp == WM_MOUSEMOVE && g_clickState->pending && !IsTaskbarPoint(mouse->pt)) {
+            InterlockedExchange(&g_clickState->pending, 0);
+        }
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HC_ACTION && g_clickState)
+        InterlockedExchange(&g_clickState->pending, 0);
+    return CallNextHookEx(NULL, code, wp, lp);
+}
 
 static BOOL SiblingPath(WCHAR *path, DWORD count, LPCWSTR name)
 {
@@ -189,11 +225,11 @@ static BOOL InstallMinimizeGuard(void)
     WCHAR path[MAX_PATH];
     HOOKPROC proc;
 #if defined(_M_ARM64) || defined(__aarch64__)
-    LPCWSTR name = L"FrontAndCenterHook-arm64.dll";
+    LPCWSTR name = L"FrontAndCenterTaskbarHook-arm64.dll";
 #elif defined(_WIN64)
-    LPCWSTR name = L"FrontAndCenterHook-x64.dll";
+    LPCWSTR name = L"FrontAndCenterTaskbarHook-x64.dll";
 #else
-    LPCWSTR name = L"FrontAndCenterHook-x86.dll";
+    LPCWSTR name = L"FrontAndCenterTaskbarHook-x86.dll";
 #endif
     if (g_hookCbt) return TRUE;
     if (!SiblingPath(path, ARRAYSIZE(path), name)) return FALSE;
@@ -279,35 +315,46 @@ static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD ev, HWND hwnd,
 {
     (void)hook; (void)thread; (void)time;
     if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
+    if (ev == EVENT_SYSTEM_FOREGROUND && g_clickState &&
+        g_clickState->foreground != HandleToUlong(hwnd))
+        InterlockedExchange(&g_clickState->pending, 0);
     if (!IsEligible(hwnd)) return;
 
-    /* Defer: let the minimize/activation that triggered this settle first. */
-    if (ev == EVENT_SYSTEM_MINIMIZESTART && g_enabled)
-        PostMessageW(g_hwnd, WM_FORCE_FRONT, (WPARAM)hwnd, 0);
-    else if (ev == EVENT_SYSTEM_FOREGROUND && g_center)
+    if (ev == EVENT_SYSTEM_FOREGROUND && g_center)
         PostMessageW(g_hwnd, WM_DO_CENTER, (WPARAM)hwnd, 0);
 }
 
 static BOOL InstallHooks(void)
 {
-    /* A WinEvent minimize notification is too late to prevent the taskbar toggle. */
+    g_clickMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+                                       sizeof(TASKBAR_CLICK_STATE), TASKBAR_CLICK_MAPPING);
+    if (!g_clickMapping) return FALSE;
+    g_clickState = (TASKBAR_CLICK_STATE *)MapViewOfFile(g_clickMapping, FILE_MAP_READ | FILE_MAP_WRITE,
+                                                      0, 0, sizeof(TASKBAR_CLICK_STATE));
+    if (!g_clickState) return FALSE;
+    ZeroMemory(g_clickState, sizeof(*g_clickState));
+    InterlockedExchange(&g_clickState->enabled, g_enabled);
+    g_hookMouse = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, GetModuleHandleW(NULL), 0);
+    g_hookKeyboard = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHookProc, GetModuleHandleW(NULL), 0);
+    if (!g_hookMouse || !g_hookKeyboard) return FALSE;
     if (!InstallMinimizeGuard() || !StartHookHosts())
         return FALSE;
-    if (!g_hookMin)
-        g_hookMin = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART,
-                                    NULL, WinEventProc, 0, 0,
-                                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     if (!g_hookFg)
         g_hookFg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
                                    NULL, WinEventProc, 0, 0,
                                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    return g_hookMin && g_hookFg;
+    return g_hookFg != NULL;
 }
 
 static void RemoveHooks(void)
 {
     size_t i;
-    if (g_hookMin) { UnhookWinEvent(g_hookMin); g_hookMin = NULL; }
+    if (g_clickState) {
+        InterlockedExchange(&g_clickState->pending, 0);
+        InterlockedExchange(&g_clickState->enabled, FALSE);
+    }
+    if (g_hookMouse) { UnhookWindowsHookEx(g_hookMouse); g_hookMouse = NULL; }
+    if (g_hookKeyboard) { UnhookWindowsHookEx(g_hookKeyboard); g_hookKeyboard = NULL; }
     if (g_hookFg)  { UnhookWinEvent(g_hookFg);  g_hookFg  = NULL; }
     if (g_hookCbt) { UnhookWindowsHookEx(g_hookCbt); g_hookCbt = NULL; }
     if (g_hookModule) { FreeLibrary(g_hookModule); g_hookModule = NULL; }
@@ -320,6 +367,8 @@ static void RemoveHooks(void)
             ZeroMemory(host, sizeof(*host));
         }
     }
+    if (g_clickState) { UnmapViewOfFile(g_clickState); g_clickState = NULL; }
+    if (g_clickMapping) { CloseHandle(g_clickMapping); g_clickMapping = NULL; }
 }
 
 /* ---------------- tray ---------------- */
@@ -349,6 +398,10 @@ static void TrayAdd(HWND hwnd)
 static void SetEnabled(BOOL on)
 {
     g_enabled = on;
+    if (g_clickState) {
+        InterlockedExchange(&g_clickState->pending, 0);
+        InterlockedExchange(&g_clickState->enabled, on);
+    }
     RegWriteDword(L"Enabled", on);
     TrayUpdate(NIM_MODIFY);
 }
@@ -359,7 +412,7 @@ static void ShowMenu(HWND hwnd)
     HMENU m = CreatePopupMenu();
     if (!m) return;
 
-    AppendMenuW(m, MF_STRING | (g_enabled ? MF_CHECKED : 0), IDM_ENABLE,  L"Never minimize / force to front");
+    AppendMenuW(m, MF_STRING | (g_enabled ? MF_CHECKED : 0), IDM_ENABLE,  L"Keep active window on taskbar click");
     AppendMenuW(m, MF_STRING | (g_center  ? MF_CHECKED : 0), IDM_CENTER,  L"Center window when activated");
     AppendMenuW(m, MF_STRING | (StartupIsEnabled() ? MF_CHECKED : 0), IDM_STARTUP, L"Start with Windows");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -393,18 +446,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_LBUTTONDBLCLK: SetEnabled(!g_enabled); break;
         }
         return 0;
-
-    case WM_FORCE_FRONT: {
-        HWND target = (HWND)wp;
-        if (g_enabled && IsWindow(target) &&
-            (IsIconic(target) || target != GetForegroundWindow())) {
-            if (IsIconic(target))
-                ShowWindow(target, SW_RESTORE);
-            ForceForeground(target);
-            if (g_center) CenterWindow(target);
-        }
-        return 0;
-    }
 
     case WM_DO_CENTER:
         if (g_center && IsWindow((HWND)wp)) CenterWindow((HWND)wp);
@@ -445,6 +486,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
     if (!wcsncmp(cmd, L"--hook-host ", 12))
         return RunHookHost(wcstoul(cmd + 12, NULL, 10));
 
+    SetProcessDPIAware();
     mtx = CreateMutexW(NULL, TRUE, L"Local\\FrontAndCenter_SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
